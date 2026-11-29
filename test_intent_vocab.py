@@ -29,8 +29,10 @@ from intent_vocab.engine import (
     candidates_from_pool,
     candidates_to_pool,
     describe_candidates,
+    answer_active_words,
     has_unowned_target,
     pack_words_from,
+    template_vocab_ids,
 )
 from intent_vocab.hook import evidence_ids, newly_added_ids, vocab_ids_from_found
 
@@ -152,7 +154,8 @@ def test_planner_spread():
     print("  plan:", res.ids)
     assert len(res.ids) == 7
     assert res.ids[0] == "cA"                       # heaviest, lowest-scored word
-    assert res.ids == ["cA", "cAB", "cB", "cA", "cC", "cB", "cC"], res.ids
+    # slot 4: cA (50, already once → 25) now yields to the unused cC (40)
+    assert res.ids == ["cA", "cAB", "cB", "cC", "cA", "cB", "cC"], res.ids
     assert set(res.ids) == {"cA", "cAB", "cB", "cC"}  # simulated credit spreads picks
     assert no_consecutive(res.ids)
     assert res.warnings == []
@@ -387,6 +390,43 @@ def test_unowned_target_and_saturated_tiebreak():
     print("  PASS")
 
 
+def test_template_candidate_and_repeat_penalty():
+    print("=" * 60); print("TEST 17 - template candidate slot words + repeat penalty"); print("=" * 60)
+    # INT…1166-like: template "C'est ma entityFamilyMember", answer vocab lists
+    # the fixed word ma + slot words mère/soeur; expected = mère.
+    entity_of = {"MERE": "entityFamilyMember", "SOEUR": "entityFamilyMember",
+                 "MA": "entityPossessive"}
+    tpl = {"fr": "C'est ma entityFamilyMember", "vocab_ids": ["MA", "MERE", "SOEUR", None]}
+    lit = {"fr": "C'est ma soeur", "vocab_ids": ["MA", "SOEUR"]}
+    assert template_vocab_ids([tpl, lit]) == {"MA", "MERE", "SOEUR"}   # literal not looked up
+    assert answer_active_words([tpl], entity_of) == {"MA"}             # slot words dropped
+    assert answer_active_words([lit], entity_of) == {"MA", "SOEUR"}    # literal unchanged
+    assert answer_active_words([tpl, lit], entity_of) == {"MA", "SOEUR"}
+    assert answer_active_words([tpl], {}) == {"MA", "MERE", "SOEUR"}   # unknown entity: kept
+    pack = {"MA", "MERE", "SOEUR"}
+    rows = {"I1166": {"interaction_vocab_id": [], "expected_vocab_id": ["MERE"],
+                      "answer_vocab_ids": sorted(answer_active_words([tpl], entity_of)),
+                      "mode": "multipleButtons"}}
+    c = build_candidates(rows, pack)[0]
+    assert c.active_ids == {"MA", "MERE"}, c.active_ids               # fixed + expected only
+
+    # Repeat penalty: a (100) already played once → 50 < b (80) → b goes first.
+    words = {"X": PackWord("X", 1.0, 50, 100, False), "Y": PackWord("Y", 0.8, 50, 100, False)}
+    a = Candidate("a", {"X"}, set(), "voice")
+    b = Candidate("b", {"Y"}, set(), "voice")
+    assert plan_slots(words, [a, b], [], set(), 1).ids == ["a"]                  # no penalty yet
+    assert plan_slots(words, [a, b], ["a", "z"], set(), 1, last_played_id="z").ids == ["b"]
+    # played twice → ×0.25: 25 < b even when b has less value
+    words2 = dict(words, Y=PackWord("Y", 0.4, 50, 100, False))                    # b = 20
+    assert plan_slots(words2, [a, b], ["a", "a"], set(), 1, last_played_id="z").ids == ["b"]
+    # only one candidate with value: it still repeats (no back-to-back)
+    one = {"X": PackWord("X", 1.0, 0, 0, False)}
+    z1, z2 = Candidate("z1", {"Q"}, set(), "voice"), Candidate("z2", {"Q"}, set(), "voice")
+    res = plan_slots(one, [Candidate("a", {"X"}, {"X"}, "voice"), z1, z2], [], set(), 3)
+    assert res.ids == ["a", "z1", "a"], res.ids
+    print("  PASS")
+
+
 def test_newly_added_ids():
     print("=" * 60); print("TEST 13 - newly_added_ids (not-understood re-record)"); print("=" * 60)
     assert newly_added_ids(None, ["B", "A"]) == ["B", "A"]            # first record, order kept
@@ -417,6 +457,7 @@ def main():
     test_hook_template_slot()
     test_build_candidates()
     test_unowned_target_and_saturated_tiebreak()
+    test_template_candidate_and_repeat_penalty()
     print("\nALL TESTS PASSED")
 
 

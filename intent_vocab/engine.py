@@ -9,13 +9,17 @@
 # Candidate words mirror the commit-time credit (intent_vocab/hook.py):
 #   passive = (interaction_vocab_id ∪ expected_vocab_id) ∩ pack
 #   active  = (vocab_ids of perfect/good answers ∪ expected_vocab_id) ∩ pack,
-#             only when the candidate's mode can give active evidence.
+#             only when the candidate's mode can give active evidence. For a
+#             TEMPLATE answer, its slot words (members of the token's entity)
+#             are dropped from its vocab_ids — the only slot word credited is
+#             the expected word (same rule as the B3 hook).
 # ============================================================================
 
 import json
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from button_realization import find_entity_tokens
 from notion_steps.planner import splice_tail
 
 from . import rules
@@ -27,6 +31,7 @@ from .repository import (
     load_pack_words,
     load_plan_tier,
     load_seen,
+    load_vocab_entity_names,
     load_word_rows,
     pick_intent_ids,
     update_cycle_tail,
@@ -45,6 +50,33 @@ ACTIVE_MODES = ("voice", "multipleButtons")
 
 def _ids(values: Optional[Iterable[Optional[str]]]) -> set:
     return {v for v in (values or []) if v}
+
+
+def template_vocab_ids(answers: Iterable[Dict[str, Any]]) -> set:
+    """Pure: every vocab id listed on a template answer (the ones whose entity
+    has to be looked up)."""
+    out = set()
+    for a in answers or []:
+        if find_entity_tokens(a.get("fr") or ""):
+            out |= _ids(a.get("vocab_ids"))
+    return out
+
+
+def answer_active_words(answers: Iterable[Dict[str, Any]], entity_of: Dict[str, str]) -> set:
+    """
+    Pure. Union of the answers' vocab_ids, minus each TEMPLATE answer's slot
+    words: a word is a slot word of an answer when its entity name is one of
+    that answer's tokens (entity_of: vocab_id -> live entity name). Fixed words
+    stay; literal answers are unchanged.
+    """
+    out = set()
+    for a in answers or []:
+        vocab = _ids(a.get("vocab_ids"))
+        tokens = set(find_entity_tokens(a.get("fr") or ""))
+        if tokens:
+            vocab = {v for v in vocab if entity_of.get(v) not in tokens}
+        out |= vocab
+    return out
 
 
 def build_candidates(rows: Dict[str, Dict[str, Any]], pack_ids: Iterable[str]) -> List[Candidate]:
@@ -113,6 +145,22 @@ def resolve_candidate_mode(plan_tier: Optional[str], authored_mode: Optional[str
 # DB
 # ---------------------------------------------------------------------------
 
+async def load_candidate_rows(conn, intent_id: str, session_level: int,
+                              plan_tier: Optional[str]) -> Dict[str, Dict[str, Any]]:
+    """Candidate rows ready for build_candidates: answer_vocab_ids with template
+    slot words removed (ONE entity lookup for all candidates) and mode resolved.
+    Shared by build_intent_cycle and the probe so both see the same thing."""
+    rows = await load_intent_candidates(conn, intent_id, session_level)
+    lookup = set()
+    for r in rows.values():
+        lookup |= template_vocab_ids(r["answers"])
+    entity_of = await load_vocab_entity_names(conn, lookup)
+    for r in rows.values():
+        r["answer_vocab_ids"] = sorted(answer_active_words(r["answers"], entity_of))
+        r["mode"] = resolve_candidate_mode(plan_tier, r["authored_mode"])
+    return rows
+
+
 async def load_pack(conn, user_id: str, intent_id: str, session_level: int
                     ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, rules.PackWord]]:
     """(snapshot meta, PackWords with the user's current scores), no locks."""
@@ -148,12 +196,10 @@ async def build_intent_cycle(
             reasons[intent_id] = "no live words"
             continue
 
-        rows = await load_intent_candidates(conn, intent_id, level)
+        rows = await load_candidate_rows(conn, intent_id, level, plan_tier)
         if not rows:
             reasons[intent_id] = f"no candidate interactions at level {level}"
             continue
-        for r in rows.values():
-            r["mode"] = resolve_candidate_mode(plan_tier, r["authored_mode"])
         candidates = build_candidates(rows, meta.keys())
         if not has_unowned_target(candidates, words):
             reasons[intent_id] = (f"no candidate touches a not-owned pack word "

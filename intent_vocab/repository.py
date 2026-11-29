@@ -6,6 +6,7 @@
 # asyncpg is not imported here so the pure modules stay importable without it.
 # ============================================================================
 
+import json
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .rules import WordScore
@@ -177,7 +178,9 @@ async def load_pack_words(conn, intent_id: str) -> Dict[str, Tuple[Any, Optional
 async def load_intent_candidates(conn, intent_id: str, session_level: int) -> Dict[str, Dict[str, Any]]:
     """
     brain_interaction_id -> {interaction_vocab_id, expected_vocab_id,
-    answer_vocab_ids (union over its live perfect/good answers), authored_mode}.
+    answers: [{"fr", "vocab_ids"}] for its live perfect/good answers,
+    authored_mode}. Template slot words are removed later, in batch
+    (engine.load_candidate_rows), not here.
     Live, tagged with the intent, >= 1 linked answer, level_from <= level + 50
     (no lower bound). Deliberately NOT filtered on subtopic live or mood.
     """
@@ -186,15 +189,17 @@ async def load_intent_candidates(conn, intent_id: str, session_level: int) -> Di
                i.interaction_vocab_id::text[] AS interaction_vocab_id,
                i.expected_vocab_id::text[]    AS expected_vocab_id,
                bit.answer_mode                AS authored_mode,
-               ARRAY(
-                   SELECT DISTINCT x
+               (
+                   SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                              'fr', ba.transcription_fr,
+                              'vocab_ids', COALESCE(ba.vocab_ids::text[], ARRAY[]::text[]))
+                          ORDER BY ba.id), '[]'::jsonb)
                    FROM brain_interaction_answer bia
                    JOIN brain_answer ba ON ba.id = bia.answer_id
-                   CROSS JOIN LATERAL unnest(ba.vocab_ids::text[]) AS x
                    WHERE bia.interaction_id = i.id
                      AND bia.answer_type IN ('perfect', 'good')
                      AND bia.live = TRUE AND ba.live = TRUE
-               ) AS answer_vocab_ids
+               ) AS answers
         FROM brain_interaction i
         LEFT JOIN brain_interaction_type bit ON bit.id = i.interaction_type_id
         WHERE i.live = TRUE
@@ -206,15 +211,34 @@ async def load_intent_candidates(conn, intent_id: str, session_level: int) -> Di
           )
         ORDER BY i.id
     """, intent_id, session_level)
-    return {
-        r["id"]: {
+    out = {}
+    for r in rows:
+        answers = r["answers"]
+        if isinstance(answers, str):  # asyncpg returns jsonb as text by default
+            answers = json.loads(answers)
+        out[r["id"]] = {
             "interaction_vocab_id": list(r["interaction_vocab_id"] or []),
             "expected_vocab_id": list(r["expected_vocab_id"] or []),
-            "answer_vocab_ids": list(r["answer_vocab_ids"] or []),
+            "answers": [{"fr": a.get("fr"), "vocab_ids": list(a.get("vocab_ids") or [])}
+                        for a in (answers or [])],
             "authored_mode": r["authored_mode"],
         }
-        for r in rows
-    }
+    return out
+
+
+async def load_vocab_entity_names(conn, vocab_ids: Iterable[str]) -> Dict[str, str]:
+    """ONE query: vocab_id -> name of its live brain_entity (the template token
+    it can fill, e.g. 'entityFamilyMember'). Words with no live entity are absent."""
+    ids = sorted(set(v for v in vocab_ids if v))
+    if not ids:
+        return {}
+    rows = await conn.fetch("""
+        SELECT v.id::text AS id, e.name
+        FROM brain_vocab v
+        JOIN brain_entity e ON e.id = v.entity_type_id
+        WHERE v.id = ANY($1::text[]) AND e.live = true
+    """, ids)
+    return {r["id"]: r["name"] for r in rows}
 
 
 async def load_plan_tier(conn, user_id: str) -> Optional[str]:

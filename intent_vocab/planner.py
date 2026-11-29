@@ -21,6 +21,10 @@ ACTIVE_FACTOR = {"voice": 1.0, "multipleButtons": 0.5, "singleButton": 0.0}
 
 SATURATED_WARNING = "pack saturated"
 
+# A candidate's value is multiplied by this for each time it is already in the
+# cycle (played + planned).
+REPEAT_FACTOR = 0.5
+
 
 @dataclass
 class Candidate:
@@ -88,12 +92,18 @@ def plan_slots(
     scores = {vid: WordScore(w.passive, w.active) for vid, w in words.items()}
     owned = {vid for vid, w in words.items() if w.owned}
     played = set(played_in_cycle)
+    played_times = Counter(played_in_cycle)
     planned: Counter = Counter()
     prev = last_played_id
 
     for _ in range(slots_needed):
         pool = [c for c in candidates if c.id != prev] or list(candidates)
-        scored = [(c, _value(c, words, scores, owned)) for c in pool]
+        # Repeat penalty: × REPEAT_FACTOR per time already in this cycle
+        # (played + planned), so close-valued candidates spread out; a lone
+        # valuable candidate still repeats (its value stays > 0).
+        scored = [(c, round(_value(c, words, scores, owned)
+                            * REPEAT_FACTOR ** (played_times[c.id] + planned[c.id]), 9))
+                  for c in pool]
         if all(v == 0 for _, v in scored) and SATURATED_WARNING not in result.warnings:
             result.warnings.append(SATURATED_WARNING)
 

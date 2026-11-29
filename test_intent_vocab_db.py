@@ -23,12 +23,11 @@ from intent_vocab.engine import (
     build_candidates,
     build_intent_cycle,
     describe_candidates,
+    load_candidate_rows,
     load_pack,
-    resolve_candidate_mode,
 )
 from intent_vocab.planner import PlannerError, plan_slots
 from intent_vocab.repository import (
-    load_intent_candidates,
     load_intent_meta,
     load_intent_state,
     load_plan_tier,
@@ -72,13 +71,12 @@ async def probe_intent(conn, user_id, intent_id, level, plan_tier):
         for vid, w in sorted(words.items())
     ])
 
-    rows = await load_intent_candidates(conn, intent_id, level)
-    for r in rows.values():
-        r["mode"] = resolve_candidate_mode(plan_tier, r["authored_mode"])
+    rows = await load_candidate_rows(conn, intent_id, level, plan_tier)
     candidates = build_candidates(rows, meta.keys())
     table = describe_candidates(candidates, words)
     for t in table:
         t["authored_mode"] = rows[t["id"]]["authored_mode"]
+        t["answers"] = rows[t["id"]]["answers"]
     show(f"candidates ({len(candidates)}) — sorted by current value", table)
 
     ratios = rules.pack_ratios(list(words.values()))
