@@ -2,6 +2,7 @@
 # cycle_manager/cycle_creation.py - Cycle Creation Logic
 # ============================================================================
 
+import asyncio
 import asyncpg
 import json
 import logging
@@ -216,15 +217,26 @@ async def start_new_cycle(
 
     # Save cycle to database (ordered_ids persisted as candidate_pool_ids
     # so advance_to_next_interaction can read them back later).
-    await db_pool.execute("""
-        INSERT INTO session_cycle (
-            id, session_id, cycle_number, subtopic_id,
-            status, started_at, cycle_level, cycle_boredom, cycle_goal,
-            candidate_pool_ids, target_notion_id, notion_step_pool, intent_pool, story_pool
-        ) VALUES ($1, $2, $3, $4, 'active', NOW(), $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb)
-    """, cycle_id, session_id, cycle_number, subtopic_id,
-        cycle_level, cycle_boredom, cycle_goal, ordered_ids, target_notion_id,
-        notion_step_pool, intent_pool, story_pool)
+    # UNIQUE (session_id, cycle_number): a concurrent request already opened
+    # this cycle → return that cycle instead of failing (no new rows).
+    try:
+        await db_pool.execute("""
+            INSERT INTO session_cycle (
+                id, session_id, cycle_number, subtopic_id,
+                status, started_at, cycle_level, cycle_boredom, cycle_goal,
+                candidate_pool_ids, target_notion_id, notion_step_pool, intent_pool, story_pool
+            ) VALUES ($1, $2, $3, $4, 'active', NOW(), $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb)
+        """, cycle_id, session_id, cycle_number, subtopic_id,
+            cycle_level, cycle_boredom, cycle_goal, ordered_ids, target_notion_id,
+            notion_step_pool, intent_pool, story_pool)
+    except asyncpg.exceptions.UniqueViolationError as e:
+        logger.warning(
+            f"Cycle {cycle_number} already exists for session {session_id} "
+            f"(constraint={getattr(e, 'constraint_name', None)}) — returning the existing cycle")
+        existing = await load_existing_cycle(db_pool, session_id, cycle_number, wait_for_interaction=True)
+        if existing is None:
+            raise
+        return existing
     
     # Save first interaction as active
     first_interaction_id = generate_id("INT")
@@ -258,6 +270,11 @@ async def start_new_cycle(
         "subtopic_id": subtopic_id,
         "ordered_interactions": ordered_ids,
         "first_interaction_id": first_interaction_id,
+        # The interaction the client should play now (= ordered_ids[0] for a
+        # new cycle; the CURRENT one for an existing cycle, see load_existing_cycle).
+        "first_brain_interaction_id": ordered_ids[0],
+        "cycle_number": cycle_number,
+        "cycle_boredom": cycle_boredom,
         "total_interactions": len(ordered_ids),
         "answer_mode": answer_mode,
         "button_purpose": button_purpose,
@@ -268,6 +285,68 @@ async def start_new_cycle(
         # The EFFECTIVE level — fallback_cycle_level if a notion/intent cycle fell back.
         "cycle_level": cycle_level,
     }
+
+
+async def load_existing_cycle(
+    db_pool: asyncpg.Pool,
+    session_id: str,
+    cycle_number: int,
+    wait_for_interaction: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    An already-opened cycle in the SAME shape as start_new_cycle's return,
+    built from session_cycle + its CURRENT session_interaction (highest
+    interaction_number). Creates nothing. None if the cycle doesn't exist or
+    has no interaction yet. wait_for_interaction: briefly poll (≤ ~1 s) for
+    the interaction row — used right after losing the INSERT race, when the
+    winner may not have inserted interaction 1 yet.
+    """
+    attempts = 6 if wait_for_interaction else 1
+    for attempt in range(attempts):
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow("""
+                SELECT sc.id AS cycle_id, sc.cycle_number, sc.subtopic_id, sc.cycle_goal,
+                       sc.cycle_level, sc.cycle_boredom, sc.target_notion_id,
+                       sc.candidate_pool_ids::text[] AS candidate_pool_ids,
+                       si.id AS interaction_id, si.brain_interaction_id,
+                       si.answer_mode, si.button_purpose
+                FROM session_cycle sc
+                LEFT JOIN LATERAL (
+                    SELECT id, brain_interaction_id, answer_mode, button_purpose
+                    FROM session_interaction
+                    WHERE cycle_id = sc.id
+                    ORDER BY interaction_number DESC
+                    LIMIT 1
+                ) si ON TRUE
+                WHERE sc.session_id = $1 AND sc.cycle_number = $2
+                ORDER BY sc.started_at DESC NULLS LAST
+                LIMIT 1
+            """, session_id, cycle_number)
+        if row is None:
+            return None
+        if row["interaction_id"] is not None:
+            pool = list(row["candidate_pool_ids"] or [])
+            return {
+                "cycle_id": row["cycle_id"],
+                "subtopic_id": row["subtopic_id"],
+                "ordered_interactions": pool,
+                "first_interaction_id": row["interaction_id"],
+                "first_brain_interaction_id": row["brain_interaction_id"],
+                "cycle_number": row["cycle_number"],
+                "cycle_boredom": float(row["cycle_boredom"] or 0),
+                "total_interactions": len(pool) or 7,
+                "answer_mode": row["answer_mode"],
+                "button_purpose": row["button_purpose"],
+                "target_notion_id": row["target_notion_id"],
+                "cycle_goal": row["cycle_goal"],
+                "cycle_level": row["cycle_level"],
+                "existing": True,
+            }
+        if attempt + 1 < attempts:
+            await asyncio.sleep(0.2)
+    logger.error(f"load_existing_cycle: cycle {cycle_number} of session {session_id} "
+                 f"exists but has no session_interaction")
+    return None
 
 
 async def advance_to_next_interaction(

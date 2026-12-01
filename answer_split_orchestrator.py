@@ -23,6 +23,8 @@ from notion_steps.engine import on_interaction_committed
 from intent_vocab.hook import on_commit_credit_words
 from intent_vocab.engine import on_interaction_committed as on_intent_interaction_committed
 from story_cycle.engine import on_interaction_committed as on_story_interaction_committed
+from advance_guard import EXISTING, OPEN, SESSION_DONE, retry_action
+from models import InsufficientInteractionsError
 from button_realization import find_entity_tokens, template_expected_ids, expected_word_verdict
 
 from session_management import (
@@ -32,7 +34,7 @@ from session_management import (
     session_service,
 )
 
-from cycle_manager.cycle_creation import advance_to_next_interaction, start_new_cycle
+from cycle_manager.cycle_creation import advance_to_next_interaction, load_existing_cycle, start_new_cycle
 from cycle_manager.interaction_dispatcher import resolve_mode_and_purpose
 from cycle_manager.cycle_completion import complete_cycle as cycle_completion_complete
 from cycle_manager.cycle_calculations import (
@@ -1148,8 +1150,41 @@ async def advance_after_interaction(interaction_id: str, user_id: str, db_pool: 
         cycle_status = await conn.fetchval(
             "SELECT status FROM session_cycle WHERE id = $1", cycle_id)
     if cycle_status == "completed":
+        # Guard A + gap 1: an earlier advance completed this cycle. Either it
+        # failed before the next cycle existed (open it now), or the next
+        # cycle is already open (return it — double tap / lost response).
+        # already_advanced=True only when the session/cycles are truly done.
+        async with db_pool.acquire() as conn:
+            srow = await conn.fetchrow(
+                "SELECT status, completed_cycles FROM session WHERE id = $1", session_id)
+            cycles = await conn.fetch(
+                "SELECT cycle_number, status FROM session_cycle WHERE session_id = $1", session_id)
+        action, n = retry_action(
+            srow["completed_cycles"] if srow else None,
+            {r["cycle_number"]: r["status"] for r in cycles},
+            srow["status"] if srow else None)
+        if action == OPEN:
+            logger.warning(f"advance: cycle {cycle_id} completed but session {session_id} has no "
+                           f"cycle {n} — opening it now (retry recovery)")
+            await _open_next_cycle_or_end(
+                base, session_id, user_id, n, session_level, session_boredom,
+                session_mood, db_pool)
+            return base
+        if action == EXISTING:
+            existing = await load_existing_cycle(db_pool, session_id, n)
+            if existing is not None:
+                logger.info(f"advance: cycle {cycle_id} already completed — returning the "
+                            f"already-open cycle {n} ({existing['cycle_id']})")
+                base["next_cycle"] = _next_cycle_payload(existing)
+                return base
+            logger.error(f"advance: cycle {n} of session {session_id} is active but has no "
+                         f"interaction — already_advanced")
         logger.info(f"advance: cycle {cycle_id} already completed — already_advanced")
         base["already_advanced"] = True
+        if action == SESSION_DONE:
+            # Session already completed (normal end, or guard B): give the
+            # client the same session_complete + summary it would have got.
+            await _session_summary_into(base, session_id, db_pool)
         return base
 
     cycle_result = await cycle_completion_complete(
@@ -1168,63 +1203,111 @@ async def advance_after_interaction(interaction_id: str, user_id: str, db_pool: 
             "SELECT completed_cycles FROM session WHERE id = $1", session_id)
 
     if completed_cycles < 3:
-        next_cycle_number = completed_cycles + 1
-        next_dynamic_level = await calculate_cycle_level(
-            session_id, next_cycle_number, session_level, db_pool)
-        next_cycle_boredom = await calculate_cycle_boredom(
-            session_id, next_cycle_number, session_boredom, db_pool)
-        next_cycle_goal = await calculate_cycle_goal(
-            session_id, next_cycle_number, db_pool)
-        next_cycle_level = resolve_cycle_level(
-            next_cycle_goal, next_cycle_number, next_dynamic_level, session_level)
-
-        next_context = await SessionContext.load(user_id, db_pool)
-        next_cycle_result = await start_new_cycle(
-            session_id=session_id,
-            context=next_context,
-            cycle_number=next_cycle_number,
-            cycle_goal=next_cycle_goal,
-            cycle_boredom=next_cycle_boredom,
-            cycle_level=next_cycle_level,
-            interaction_user_level=next_cycle_level,
-            session_mood=session_mood,
-            db_pool=db_pool,
-            fallback_cycle_level=next_dynamic_level if next_cycle_goal in ("notion", "intent") else None,
-        )
-        base["next_cycle"] = {
-            "cycle_id": next_cycle_result["cycle_id"],
-            "cycle_number": next_cycle_number,
-            "subtopic_id": next_cycle_result["subtopic_id"],
-            # Effective goal (may be 'story' after a notion/intent fallback).
-            "cycle_goal": next_cycle_result["cycle_goal"],
-            # Effective level (the dynamic one after a notion fallback).
-            "cycle_level": next_cycle_result["cycle_level"],
-            "cycle_boredom": float(next_cycle_boredom),
-            "first_interaction_id": next_cycle_result["first_interaction_id"],
-            "first_brain_interaction_id": next_cycle_result["ordered_interactions"][0],
-            "answer_mode": next_cycle_result["answer_mode"],
-            "button_purpose": next_cycle_result["button_purpose"],
-        }
+        await _open_next_cycle_or_end(
+            base, session_id, user_id, completed_cycles + 1, session_level,
+            session_boredom, session_mood, db_pool)
     else:
-        base["session_complete"] = True
-        await session_service.complete_session(session_id, db_pool)
-        async with db_pool.acquire() as conn:
-            cs = await conn.fetchrow("""
-                SELECT id, status, completed_cycles, total_score,
-                       average_score_per_interaction, total_duration_seconds, completed_at
-                FROM session WHERE id = $1
-            """, session_id)
-        base["session_summary"] = {
-            "session_id": cs["id"],
-            "status": cs["status"],
-            "completed_cycles": cs["completed_cycles"],
-            "total_score": cs["total_score"],
-            "average_score_per_interaction": (
-                float(cs["average_score_per_interaction"])
-                if cs["average_score_per_interaction"] is not None else None
-            ),
-            "total_duration_seconds": cs["total_duration_seconds"],
-            "completed_at": cs["completed_at"].isoformat() if cs["completed_at"] else None,
-        }
+        await _complete_session_into(base, session_id, db_pool)
 
     return base
+
+
+async def _open_next_cycle(session_id: str, user_id: str, next_cycle_number: int,
+                           session_level, session_boredom: float, session_mood,
+                           db_pool: asyncpg.Pool) -> Dict:
+    """Compute the next cycle's level/boredom/goal and start it. Returns the
+    `next_cycle` payload. Raises whatever start_new_cycle raises."""
+    next_dynamic_level = await calculate_cycle_level(
+        session_id, next_cycle_number, session_level, db_pool)
+    next_cycle_boredom = await calculate_cycle_boredom(
+        session_id, next_cycle_number, session_boredom, db_pool)
+    next_cycle_goal = await calculate_cycle_goal(
+        session_id, next_cycle_number, db_pool)
+    next_cycle_level = resolve_cycle_level(
+        next_cycle_goal, next_cycle_number, next_dynamic_level, session_level)
+
+    next_context = await SessionContext.load(user_id, db_pool)
+    next_cycle_result = await start_new_cycle(
+        session_id=session_id,
+        context=next_context,
+        cycle_number=next_cycle_number,
+        cycle_goal=next_cycle_goal,
+        cycle_boredom=next_cycle_boredom,
+        cycle_level=next_cycle_level,
+        interaction_user_level=next_cycle_level,
+        session_mood=session_mood,
+        db_pool=db_pool,
+        fallback_cycle_level=next_dynamic_level if next_cycle_goal in ("notion", "intent") else None,
+    )
+    return _next_cycle_payload(next_cycle_result, next_cycle_number, float(next_cycle_boredom))
+
+
+def _next_cycle_payload(result: Dict, cycle_number: Optional[int] = None,
+                        cycle_boredom: Optional[float] = None) -> Dict:
+    """`next_cycle` payload from a start_new_cycle-shaped dict (a new cycle,
+    or an existing one from load_existing_cycle)."""
+    return {
+        "cycle_id": result["cycle_id"],
+        "cycle_number": cycle_number if cycle_number is not None else result["cycle_number"],
+        "subtopic_id": result["subtopic_id"],
+        # Effective goal (may be 'story' after a notion/intent fallback).
+        "cycle_goal": result["cycle_goal"],
+        # Effective level (the dynamic one after a notion fallback).
+        "cycle_level": result["cycle_level"],
+        "cycle_boredom": float(cycle_boredom if cycle_boredom is not None
+                               else result.get("cycle_boredom") or 0),
+        # The interaction to play now: the first of a new cycle, the CURRENT
+        # one of an existing cycle.
+        "first_interaction_id": result["first_interaction_id"],
+        "first_brain_interaction_id": result.get("first_brain_interaction_id")
+                                      or result["ordered_interactions"][0],
+        "answer_mode": result["answer_mode"],
+        "button_purpose": result["button_purpose"],
+    }
+
+
+async def _open_next_cycle_or_end(base: Dict, session_id: str, user_id: str,
+                                  next_cycle_number: int, session_level,
+                                  session_boredom: float, session_mood,
+                                  db_pool: asyncpg.Pool) -> None:
+    """Guard B: no content for any cycle (InsufficientInteractionsError) →
+    end the session cleanly instead of leaving it without a cycle. Any other
+    exception propagates (guard A recovers on the client's retry)."""
+    try:
+        base["next_cycle"] = await _open_next_cycle(
+            session_id, user_id, next_cycle_number, session_level,
+            session_boredom, session_mood, db_pool)
+    except InsufficientInteractionsError as e:
+        logger.error(f"story content gap: no cycle could be opened — session ended early "
+                     f"(session={session_id}, user={user_id}, cycle_number={next_cycle_number}): {e}")
+        await _complete_session_into(base, session_id, db_pool)
+
+
+async def _complete_session_into(base: Dict, session_id: str, db_pool: asyncpg.Pool) -> None:
+    await session_service.complete_session(session_id, db_pool)
+    await _session_summary_into(base, session_id, db_pool)
+
+
+async def _session_summary_into(base: Dict, session_id: str, db_pool: asyncpg.Pool) -> None:
+    """READ-ONLY: session_complete=True + the normal session summary from the
+    session row. Completes nothing (used as-is for a retried advance on an
+    already-completed session)."""
+    base["session_complete"] = True
+    async with db_pool.acquire() as conn:
+        cs = await conn.fetchrow("""
+            SELECT id, status, completed_cycles, total_score,
+                   average_score_per_interaction, total_duration_seconds, completed_at
+            FROM session WHERE id = $1
+        """, session_id)
+    base["session_summary"] = {
+        "session_id": cs["id"],
+        "status": cs["status"],
+        "completed_cycles": cs["completed_cycles"],
+        "total_score": cs["total_score"],
+        "average_score_per_interaction": (
+            float(cs["average_score_per_interaction"])
+            if cs["average_score_per_interaction"] is not None else None
+        ),
+        "total_duration_seconds": cs["total_duration_seconds"],
+        "completed_at": cs["completed_at"].isoformat() if cs["completed_at"] else None,
+    }

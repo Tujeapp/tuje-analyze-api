@@ -474,11 +474,14 @@ async def start_cycle_endpoint(request: StartCycleRequest, http_request: Request
             cycle_id=cycle_data['cycle_id'],
             subtopic_id=cycle_data['subtopic_id'],
             first_interaction_id=cycle_data['first_interaction_id'],
-            first_brain_interaction_id=cycle_data['ordered_interactions'][0],
+            # The interaction to play now (the CURRENT one if the cycle already
+            # existed — UNIQUE (session_id, cycle_number) race, see start_new_cycle).
+            first_brain_interaction_id=(cycle_data.get('first_brain_interaction_id')
+                                        or cycle_data['ordered_interactions'][0]),
             total_interactions=len(cycle_data.get('ordered_interactions', [])),
             # Effective level (the dynamic one after a notion fallback).
             cycle_level=cycle_data['cycle_level'],
-            cycle_boredom=cycle_boredom,
+            cycle_boredom=cycle_data.get('cycle_boredom', cycle_boredom),
             # Effective goal (may be 'story' after a notion/intent fallback).
             cycle_goal=cycle_data['cycle_goal'],
             answer_mode=cycle_data.get('answer_mode'),
