@@ -13,6 +13,7 @@ from interaction_search_intent import find_best_intent_interactions_with_fallbac
 from helpers import generate_id
 from notion_steps.engine import build_notion_cycle
 from intent_vocab.engine import build_intent_cycle
+from story_cycle.engine import build_story_cycle
 from .interaction_selection import select_cycle_interactions
 from .interaction_dispatcher import resolve_mode_and_purpose
 
@@ -77,11 +78,14 @@ async def start_new_cycle(
     subtopic_id = None
     notion_step_pool = None  # JSON text; notion cycles only, NULL otherwise
     intent_pool = None       # JSON text; intent cycles only, NULL otherwise
+    story_pool = None        # JSON text; engine-built story cycles only, NULL otherwise
 
     # Both fallbacks below run BEFORE the session_cycle INSERT, so a fallen-back
     # row records cycle_goal='story', target_notion_id=NULL, intent_pool=NULL, and
-    # resolve_mode_and_purpose sees 'story'. The story search is NOT wrapped:
-    # if it fails too, it raises exactly as before.
+    # resolve_mode_and_purpose sees 'story'. A story cycle (direct or fallen
+    # back) is built by the story engine; the LEGACY story search runs only if
+    # that yields nothing, and is NOT wrapped: if it fails too, it raises
+    # exactly as before.
 
     # NOTION: built from notion steps on ONE connection. The plan is already
     # ordered, so select_cycle_interactions is skipped for this path.
@@ -156,6 +160,38 @@ async def start_new_cycle(
             ordered_ids, pool = intent_plan
             intent_pool = json.dumps(pool)
 
+    # STORY (Story Cycle spec §3): built by the story engine on ONE connection,
+    # also for a notion/intent cycle that fell back to story above. The plan is
+    # already ordered (select_cycle_interactions skipped). No plan (only when
+    # no live subtopic has a single playable interaction) or ANY error → the
+    # LEGACY story search below, exactly as before.
+    if ordered_ids is None and cycle_goal == "story":
+        story_plan = None
+        try:
+            async with db_pool.acquire() as conn:
+                story_plan = await build_story_cycle(
+                    conn, user_id=context.user_id, level=interaction_user_level, slots=7)
+        except Exception:
+            logger.error(
+                f"Cycle {cycle_number} 'story' engine build raised (user={context.user_id}, "
+                f"session={session_id}, cycle_number={cycle_number}) — using legacy story search",
+                exc_info=True,
+            )
+            story_plan = None
+        if story_plan is not None and len(story_plan[0]) == 7:
+            ordered_ids, pool = story_plan
+            subtopic_id = pool["subtopic_id"]
+            story_pool = json.dumps(pool, default=str)
+        else:
+            if story_plan is not None:
+                logger.error(f"Cycle {cycle_number} 'story' engine returned "
+                             f"{len(story_plan[0])} ids — using legacy story search")
+            else:
+                logger.warning(
+                    f"Cycle {cycle_number} 'story' engine found no plan — using legacy story "
+                    f"search (user={context.user_id}, session={session_id}, "
+                    f"level={interaction_user_level})")
+
     if ordered_ids is None and interactions is None:
         interactions = await find_best_subtopic_with_fallback(
             db_pool=db_pool,
@@ -184,11 +220,11 @@ async def start_new_cycle(
         INSERT INTO session_cycle (
             id, session_id, cycle_number, subtopic_id,
             status, started_at, cycle_level, cycle_boredom, cycle_goal,
-            candidate_pool_ids, target_notion_id, notion_step_pool, intent_pool
-        ) VALUES ($1, $2, $3, $4, 'active', NOW(), $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb)
+            candidate_pool_ids, target_notion_id, notion_step_pool, intent_pool, story_pool
+        ) VALUES ($1, $2, $3, $4, 'active', NOW(), $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb)
     """, cycle_id, session_id, cycle_number, subtopic_id,
         cycle_level, cycle_boredom, cycle_goal, ordered_ids, target_notion_id,
-        notion_step_pool, intent_pool)
+        notion_step_pool, intent_pool, story_pool)
     
     # Save first interaction as active
     first_interaction_id = generate_id("INT")

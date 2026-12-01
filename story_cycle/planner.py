@@ -8,7 +8,8 @@
 #   Next:   (a) follow-ups allowed by the last COMMITTED answer
 #               (only known for the first re-planned slot),
 #           (b) follow_up_ids of the previous interaction,
-#           (c) best remaining by vocab value.
+#           (c) best remaining: level_from <= L first, then closest to L,
+#               vocab value breaks ties.
 #   Only allowed (playable) ids of the chosen subtopic; no repeat while an
 #   alternative exists; seen in the last 4 days ranks last inside each tier.
 #   Success is SIMULATED after each pick (same credit as the intent planner).
@@ -97,7 +98,8 @@ def plan_pool(sub: Subtopic, words: Dict[str, PackWord], allowed: Iterable[str],
                                                    abs(x(b).level - level), b))
                 source = "entry"
             else:
-                pick = min(avail, key=lambda b: (b in seen_recent, -val(b), abs(x(b).level - level), b))
+                pick = min(avail, key=lambda b: (b in seen_recent, x(b).level > level,
+                                                 abs(x(b).level - level), -val(b), b))
                 source = "best"
         else:
             tiers = []
@@ -111,10 +113,12 @@ def plan_pool(sub: Subtopic, words: Dict[str, PackWord], allowed: Iterable[str],
                     pick, source = min(cands, key=in_tier_key), name
                     break
             if pick is None:
-                # Entry points rank after non-entry ones mid-conversation
-                # (they re-open the conversation).
-                pick = min(avail, key=lambda b: (b in seen_recent, -val(b), x(b).entry_point,
-                                                 abs(x(b).level - level), b))
+                # Tier (c): level closeness first (level_from <= L, then
+                # closest to L), vocab value breaks ties; entry points rank
+                # after non-entry ones mid-conversation (they re-open it).
+                pick = min(avail, key=lambda b: (b in seen_recent, x(b).level > level,
+                                                 abs(x(b).level - level), -val(b),
+                                                 x(b).entry_point, b))
                 source = "best"
 
         result.ids.append(pick)
@@ -159,7 +163,7 @@ def build_plan(subtopics: Dict[str, Subtopic], words: Dict[str, PackWord], notio
     Always `slots` ids unless no subtopic has a single playable interaction
     (returns None).
     """
-    ranking = rules.rank_subtopics(subtopics, level, words, notion_steps, played)
+    ranking = rules.rank_subtopics(subtopics, level, words, notion_steps, played, seen_recent)
     gaps: List[str] = []
 
     for rank, b in enumerate(ranking):

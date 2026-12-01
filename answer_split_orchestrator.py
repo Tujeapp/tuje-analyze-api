@@ -22,6 +22,7 @@ from interaction_scoring import binary_level0_score, compute_interaction_score
 from notion_steps.engine import on_interaction_committed
 from intent_vocab.hook import on_commit_credit_words
 from intent_vocab.engine import on_interaction_committed as on_intent_interaction_committed
+from story_cycle.engine import on_interaction_committed as on_story_interaction_committed
 from button_realization import find_entity_tokens, template_expected_ids, expected_word_verdict
 
 from session_management import (
@@ -809,6 +810,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
                 await _intent_vocab_hook(interaction_id, answer_id, db_pool)
                 if interaction["cycle_goal"] == "intent":
                     await _intent_replan_hook(interaction_id, answer_id, db_pool)
+                if interaction["cycle_goal"] == "story":
+                    await _story_replan_hook(interaction_id, answer_id, db_pool)
                 return await _commit_recap(interaction_id, db_pool)
 
             gross = brow["prior_score"] if brow["prior_score"] is not None else 100
@@ -852,6 +855,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
             await _intent_vocab_hook(interaction_id, answer_id, db_pool)
             if interaction["cycle_goal"] == "intent":
                 await _intent_replan_hook(interaction_id, answer_id, db_pool)
+            if interaction["cycle_goal"] == "story":
+                await _story_replan_hook(interaction_id, answer_id, db_pool)
         elif matched_answer_id:
             async with db_pool.acquire() as conn:
                 srow = await conn.fetchrow("""
@@ -888,6 +893,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
                 await _intent_vocab_hook(interaction_id, answer_id, db_pool)
                 if interaction["cycle_goal"] == "intent":
                     await _intent_replan_hook(interaction_id, answer_id, db_pool)
+                if interaction["cycle_goal"] == "story":
+                    await _story_replan_hook(interaction_id, answer_id, db_pool)
                 return await _commit_recap(interaction_id, db_pool)
 
             gross = srow["prior_score"] if srow["prior_score"] is not None else 100
@@ -916,6 +923,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
             await _intent_vocab_hook(interaction_id, answer_id, db_pool)
             if interaction["cycle_goal"] == "intent":
                 await _intent_replan_hook(interaction_id, answer_id, db_pool)
+            if interaction["cycle_goal"] == "story":
+                await _story_replan_hook(interaction_id, answer_id, db_pool)
         else:
             # No matched answer — user forced past. Incomplete, unscored.
             await answer_service.mark_as_final_answer(
@@ -929,6 +938,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
             await _intent_vocab_hook(interaction_id, answer_id, db_pool)
             if interaction["cycle_goal"] == "intent":
                 await _intent_replan_hook(interaction_id, answer_id, db_pool)
+            if interaction["cycle_goal"] == "story":
+                await _story_replan_hook(interaction_id, answer_id, db_pool)
         return await _commit_recap(interaction_id, db_pool)
 
     # Button modes only (voice returns early above): shared completion tail.
@@ -942,6 +953,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
     await _intent_vocab_hook(interaction_id, answer_id, db_pool)
     if interaction["cycle_goal"] == "intent":
         await _intent_replan_hook(interaction_id, answer_id, db_pool)
+    if interaction["cycle_goal"] == "story":
+        await _story_replan_hook(interaction_id, answer_id, db_pool)
 
     return await _commit_recap(interaction_id, db_pool)
 
@@ -981,6 +994,20 @@ async def _intent_replan_hook(interaction_id: str, answer_id: str, db_pool: asyn
             await on_intent_interaction_committed(conn, interaction_id, answer_id)
     except Exception:
         logger.error(f"intent re-plan hook failed for {interaction_id} — commit kept, "
+                     f"tail unchanged", exc_info=True)
+
+
+async def _story_replan_hook(interaction_id: str, answer_id: str, db_pool: asyncpg.Pool) -> None:
+    """Story cycles: tail re-plan from the cycle's story_pool snapshot, the
+    committed answer's follow-ups first (Story Cycle spec §3.3). No-op for a
+    legacy-built story cycle (story_pool NULL). Runs AFTER _intent_vocab_hook
+    so values see this answer's word credit; own connection; any failure is
+    logged and the commit stands."""
+    try:
+        async with db_pool.acquire() as conn:
+            await on_story_interaction_committed(conn, interaction_id, answer_id)
+    except Exception:
+        logger.error(f"story re-plan hook failed for {interaction_id} — commit kept, "
                      f"tail unchanged", exc_info=True)
 
 

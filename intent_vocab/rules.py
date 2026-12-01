@@ -116,10 +116,12 @@ def is_owned(
 
 
 def weight_of(commonness) -> float:
+    """Commonness clamped to [0, 1]; NULL = DEFAULT_WEIGHT. Guard only — the
+    real commonness scale is decided later with content."""
     if commonness is None:
         return DEFAULT_WEIGHT
     w = float(commonness)
-    return 0.0 if w < 0 else w
+    return min(1.0, max(0.0, w))
 
 
 @dataclass

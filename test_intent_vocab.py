@@ -97,6 +97,7 @@ def test_is_owned():
 def test_pack_ratios():
     print("=" * 60); print("TEST 4 - pack_ratios"); print("=" * 60)
     assert weight_of(None) == 0.5 and weight_of(-2) == 0 and weight_of(0.8) == 0.8
+    assert weight_of(7) == 1.0 and weight_of("1.5") == 1.0  # clamped to [0, 1]
     words = [
         PackWord("a", 1.0, 100, 100, True),   # owned
         PackWord("b", None, 100, 0, False),   # understood, weight 0.5

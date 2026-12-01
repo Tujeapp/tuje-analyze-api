@@ -29,7 +29,8 @@ LEVEL_FIT_POINTS = 100   # level_from <= L <= level_to (NULL bound = open)
 ENTRY_POINTS = 100       # has >= 1 playable entry point
 VOCAB_BONUS_MAX = 60.0
 NOTION_BONUS_MAX = 39.0  # VOCAB_BONUS_MAX + NOTION_BONUS_MAX < min(fit term)
-VOCAB_SATURATION = 300.0 # summed word need that earns the full vocab bonus
+VOCAB_SATURATION = 100.0 # AVERAGE need per playable interaction for the full vocab
+                         # bonus (= one brand-new weight-1 word per interaction)
 NOTION_SATURATION = 3    # interactions on in-progress notion steps for the full bonus
 
 assert VOCAB_BONUS_MAX + NOTION_BONUS_MAX < min(FRESH_POINTS, LEVEL_FIT_POINTS, ENTRY_POINTS)
@@ -99,9 +100,12 @@ def word_need(word_ids: Iterable[str], words: Dict[str, PackWord]) -> float:
 
 def score_subtopic(sub: Subtopic, level: int, words: Dict[str, PackWord],
                    notion_steps: Set[str], played_recently: bool,
-                   last_played: Optional[float]) -> Dict[str, Any]:
+                   last_played: Optional[float],
+                   seen_recent: Iterable[str] = ()) -> Dict[str, Any]:
     """The ONE scoring function. Fit and bonus are computed on the base-window
-    playable interactions. Returns the full breakdown."""
+    playable interactions. Returns the full breakdown.
+    Vocab need is the AVERAGE need per playable interaction (a big subtopic
+    doesn't win on size alone)."""
     ids = playable_ids(sub, level, LEVEL_WINDOW)
     inters = [sub.interactions[i] for i in ids]
     fresh = 0 if played_recently else FRESH_POINTS
@@ -109,7 +113,7 @@ def score_subtopic(sub: Subtopic, level: int, words: Dict[str, PackWord],
     entries = sum(1 for x in inters if x.entry_point)
     entry = ENTRY_POINTS if entries else 0
 
-    need = word_need(set().union(*[x.word_ids for x in inters]) if inters else set(), words)
+    need = round(sum(word_need(x.word_ids, words) for x in inters) / len(inters), 9) if inters else 0.0
     vocab_bonus = round(VOCAB_BONUS_MAX * min(1.0, need / VOCAB_SATURATION), 3)
     notion_hits = sum(1 for x in inters if x.notion_step_ids & notion_steps)
     notion_bonus = round(NOTION_BONUS_MAX * min(1.0, notion_hits / NOTION_SATURATION), 3)
@@ -119,6 +123,8 @@ def score_subtopic(sub: Subtopic, level: int, words: Dict[str, PackWord],
         "name": sub.name,
         "eligible": len(ids) >= CYCLE_SIZE,
         "playable": len(ids),
+        # Playable at step 0 (base window, seen-recently excluded): tie-break.
+        "playable_step0": len(playable_ids(sub, level, LEVEL_WINDOW, seen_recent)),
         "entry_points": entries,
         "fresh": fresh,
         "level_fit": lvl,
@@ -138,16 +144,19 @@ def score_subtopic(sub: Subtopic, level: int, words: Dict[str, PackWord],
 
 def ranking_key(b: Dict[str, Any]):
     """Eligible first, then total desc, then least recently played (never
-    played first), then id — deterministic."""
+    played first), then more playable at step 0, then id — deterministic."""
     lp = b["last_played"]
-    return (not b["eligible"], -b["total"], lp is not None, lp or 0.0, b["subtopic_id"])
+    return (not b["eligible"], -b["total"], lp is not None, lp or 0.0,
+            -b["playable_step0"], b["subtopic_id"])
 
 
 def rank_subtopics(subtopics: Dict[str, Subtopic], level: int, words: Dict[str, PackWord],
-                   notion_steps: Set[str], played: Dict[str, Any]) -> List[Dict[str, Any]]:
+                   notion_steps: Set[str], played: Dict[str, Any],
+                   seen_recent: Iterable[str] = ()) -> List[Dict[str, Any]]:
     """played: subtopic_id -> (last_played_epoch, played_in_last_7_days)."""
+    seen = set(seen_recent)
     out = []
     for sid, sub in subtopics.items():
         last, recent = played.get(sid, (None, False))
-        out.append(score_subtopic(sub, level, words, notion_steps, bool(recent), last))
+        out.append(score_subtopic(sub, level, words, notion_steps, bool(recent), last, seen))
     return sorted(out, key=ranking_key)

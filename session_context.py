@@ -25,13 +25,17 @@ class SessionContext:
         seen interaction IDs look back 4 days (recent-repeat avoidance).
         """
         async with db_pool.acquire() as conn:
-            # Subtopics from cycles completed in the last 7 days for this user.
+            # Subtopics from STORY cycles completed in the last 7 days for this
+            # user. Notion/intent cycles store their first interaction's
+            # subtopic and must not hide it from story (same rule as the story
+            # engine's own history, story_cycle.repository.load_story_played).
             subtopic_rows = await conn.fetch(
                 """
                 SELECT DISTINCT sc.subtopic_id
                 FROM session_cycle sc
                 JOIN session s ON sc.session_id = s.id
                 WHERE s.user_id = $1
+                  AND sc.cycle_goal = 'story'
                   AND sc.completed_at >= NOW() - INTERVAL '7 days'
                   AND sc.subtopic_id IS NOT NULL
                 """,

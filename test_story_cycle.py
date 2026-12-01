@@ -96,6 +96,18 @@ def test_bonus_orders_same_fit_and_tiebreak():
     played = {"X": (500.0, False), "Y": (100.0, False)}
     rk = rank_subtopics(subs, 0, {}, set(), played)
     assert [x["subtopic_id"] for x in rk] == ["W", "Z", "Y", "X"], [x["subtopic_id"] for x in rk]
+    # Equal never-played: more playable at step 0 (seen-recently excluded) first, then id.
+    subs2 = {"P": subtopic("P", 9), "Q": subtopic("Q", 8), "R": subtopic("R", 8)}
+    rk = rank_subtopics(subs2, 0, {}, set(), {}, seen_recent={"P_0", "P_1", "P_2"})
+    assert [x["subtopic_id"] for x in rk] == ["Q", "R", "P"], [x["subtopic_id"] for x in rk]
+    assert rk[2]["playable_step0"] == 6
+    # Vocab bonus = AVERAGE need per playable interaction: size alone doesn't win.
+    wd = {"n": PackWord("n", 1.0, 50, 50, False)}
+    small = subtopic("S7", 7, words_fn=lambda k: ["n"])
+    big = subtopic("B20", 20, words_fn=lambda k: ["n"] if k < 7 else [])
+    rk = {b["subtopic_id"]: b for b in rank_subtopics({"S7": small, "B20": big}, 0, wd, set(), {})}
+    assert rk["S7"]["vocab_need"] == 50 and rk["B20"]["vocab_need"] == 17.5
+    assert rk["S7"]["vocab_bonus"] > rk["B20"]["vocab_bonus"]
     # Not eligible (< 7 playable) ranks after every eligible one.
     subs["SMALL"] = subtopic("SMALL", 6)
     rk = rank_subtopics(subs, 0, {}, set(), {"W": (1.0, True)})
@@ -117,13 +129,29 @@ def test_pool_order_entry_and_follow_ups():
     plan = plan_pool(s, words, s.interactions.keys(), set(), 20, 7)
     assert plan.ids[:3] == ["e_lo", "f1", "f2"], plan.ids
     assert plan.sources[:3] == ["entry", "follow_up", "follow_up"]
-    # Tier (c) is value first: e_hi (2 words) beats v (1 word) even as an entry.
-    assert plan.ids[3:5] == ["e_hi", "v"], plan.ids
-    # At equal value (0), a non-entry beats an entry point mid-conversation.
+    # Tier (c): level_from <= L first (v/n1/n2 at 0; value puts v first),
+    # e_hi (level 40 > L=20) last despite its 2 words.
+    assert plan.ids[3:] == ["v", "n1", "n2", "e_hi"], plan.ids
+    # At equal level/value, a non-entry beats an entry point mid-conversation.
     s.interactions["e_late"] = inter("S", "e_late", entry=True)
     plan = plan_pool(s, {}, s.interactions.keys(), set(), 20, 8)
-    assert plan.ids[-1] == "e_late", plan.ids
+    assert plan.ids[-2:] == ["e_late", "e_hi"], plan.ids
     assert len(set(plan.ids)) == 8
+
+
+def test_tier_c_level_closeness():
+    print("TEST 4b - tier (c): <= L first, then closest to L, value breaks ties")
+    s = Subtopic("S")
+    s.interactions = {
+        "e": inter("S", "e", level=0, entry=True),
+        "far_lo": inter("S", "far_lo", level=0, words=["w1", "w2"]),
+        "near_lo": inter("S", "near_lo", level=90),
+        "near_hi": inter("S", "near_hi", level=101),
+        "tie_a": inter("S", "tie_a", level=80), "tie_b": inter("S", "tie_b", level=80, words=["w1"]),
+    }
+    words = {w: PackWord(w, 1.0, 0, 0, False) for w in ("w1", "w2")}
+    plan = plan_pool(s, words, s.interactions.keys(), set(), 100, 6)
+    assert plan.ids == ["e", "near_lo", "tie_b", "tie_a", "far_lo", "near_hi"], plan.ids
 
 
 def test_seen_recent_ranks_last():
@@ -246,6 +274,7 @@ if __name__ == "__main__":
     test_score_fit_beats_bonus()
     test_bonus_orders_same_fit_and_tiebreak()
     test_pool_order_entry_and_follow_ups()
+    test_tier_c_level_closeness()
     test_seen_recent_ranks_last()
     test_answer_follows_first_on_replan()
     test_simulated_credit_spreads()
