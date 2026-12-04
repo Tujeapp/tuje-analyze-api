@@ -21,6 +21,8 @@ from bonus_malus_engine import evaluate_interaction_bonus_malus
 from interaction_scoring import binary_level0_score, compute_interaction_score
 from notion_steps.engine import on_interaction_committed
 from intent_vocab.hook import on_commit_credit_words
+from notion_growth.engine import on_commit_grow_notions
+from notion_growth.rules import GROWTH_GOALS
 from intent_vocab.engine import on_interaction_committed as on_intent_interaction_committed
 from story_cycle.engine import on_interaction_committed as on_story_interaction_committed
 from advance_guard import EXISTING, OPEN, SESSION_DONE, retry_action
@@ -810,6 +812,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
                 if interaction["cycle_goal"] == "notion":
                     await _notion_step_hook(interaction_id, answer_id, db_pool)
                 await _intent_vocab_hook(interaction_id, answer_id, db_pool)
+                if interaction["cycle_goal"] in GROWTH_GOALS:
+                    await _notion_growth_hook(interaction_id, answer_id, db_pool)
                 if interaction["cycle_goal"] == "intent":
                     await _intent_replan_hook(interaction_id, answer_id, db_pool)
                 if interaction["cycle_goal"] == "story":
@@ -855,6 +859,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
             if interaction["cycle_goal"] == "notion":
                 await _notion_step_hook(interaction_id, answer_id, db_pool)
             await _intent_vocab_hook(interaction_id, answer_id, db_pool)
+            if interaction["cycle_goal"] in GROWTH_GOALS:
+                await _notion_growth_hook(interaction_id, answer_id, db_pool)
             if interaction["cycle_goal"] == "intent":
                 await _intent_replan_hook(interaction_id, answer_id, db_pool)
             if interaction["cycle_goal"] == "story":
@@ -893,6 +899,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
                 if interaction["cycle_goal"] == "notion":
                     await _notion_step_hook(interaction_id, answer_id, db_pool)
                 await _intent_vocab_hook(interaction_id, answer_id, db_pool)
+                if interaction["cycle_goal"] in GROWTH_GOALS:
+                    await _notion_growth_hook(interaction_id, answer_id, db_pool)
                 if interaction["cycle_goal"] == "intent":
                     await _intent_replan_hook(interaction_id, answer_id, db_pool)
                 if interaction["cycle_goal"] == "story":
@@ -923,6 +931,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
             if interaction["cycle_goal"] == "notion":
                 await _notion_step_hook(interaction_id, answer_id, db_pool)
             await _intent_vocab_hook(interaction_id, answer_id, db_pool)
+            if interaction["cycle_goal"] in GROWTH_GOALS:
+                await _notion_growth_hook(interaction_id, answer_id, db_pool)
             if interaction["cycle_goal"] == "intent":
                 await _intent_replan_hook(interaction_id, answer_id, db_pool)
             if interaction["cycle_goal"] == "story":
@@ -938,6 +948,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
             if interaction["cycle_goal"] == "notion":
                 await _notion_step_hook(interaction_id, answer_id, db_pool)
             await _intent_vocab_hook(interaction_id, answer_id, db_pool)
+            if interaction["cycle_goal"] in GROWTH_GOALS:
+                await _notion_growth_hook(interaction_id, answer_id, db_pool)
             if interaction["cycle_goal"] == "intent":
                 await _intent_replan_hook(interaction_id, answer_id, db_pool)
             if interaction["cycle_goal"] == "story":
@@ -953,6 +965,8 @@ async def commit_answer(interaction_id: str, answer_id: str, db_pool: asyncpg.Po
     if interaction["cycle_goal"] == "notion":
         await _notion_step_hook(interaction_id, answer_id, db_pool)
     await _intent_vocab_hook(interaction_id, answer_id, db_pool)
+    if interaction["cycle_goal"] in GROWTH_GOALS:
+        await _notion_growth_hook(interaction_id, answer_id, db_pool)
     if interaction["cycle_goal"] == "intent":
         await _intent_replan_hook(interaction_id, answer_id, db_pool)
     if interaction["cycle_goal"] == "story":
@@ -984,6 +998,20 @@ async def _intent_vocab_hook(interaction_id: str, answer_id: str, db_pool: async
     except Exception:
         logger.error(f"intent-vocab hook failed for {interaction_id} — commit kept, "
                      f"words not credited", exc_info=True)
+
+
+async def _notion_growth_hook(interaction_id: str, answer_id: str, db_pool: asyncpg.Pool) -> None:
+    """Story/intent cycles: +score for learning notions linked to a correct
+    answer, owned at 100 (Cycle Goal Decision spec §3, G1). Runs after
+    _intent_vocab_hook, complete OR incomplete; own connection, one
+    transaction, idempotent via session_interaction.notion_credited; any
+    failure is logged and the commit stands."""
+    try:
+        async with db_pool.acquire() as conn:
+            await on_commit_grow_notions(conn, interaction_id, answer_id)
+    except Exception:
+        logger.error(f"notion-growth hook failed for {interaction_id} — commit kept, "
+                     f"notions not credited", exc_info=True)
 
 
 async def _intent_replan_hook(interaction_id: str, answer_id: str, db_pool: asyncpg.Pool) -> None:
