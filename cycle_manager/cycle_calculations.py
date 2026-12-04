@@ -6,6 +6,9 @@ import asyncpg
 import logging
 from typing import Optional
 
+from cycle_goal.rules import decide_cycle_goal
+from cycle_goal.signals import load_signals
+
 logger = logging.getLogger(__name__)
 
 # Values user_behavior.force_cycle_goal may take (testing override).
@@ -166,7 +169,36 @@ async def calculate_cycle_goal(
     db_pool: asyncpg.Pool
 ) -> str:
     """
-    Determine cycle goal.
+    Decide the cycle goal ('story' | 'notion' | 'intent') from the user's data
+    (Cycle Goal Decision spec §2: cycle_goal.signals.load_signals →
+    cycle_goal.rules.decide_cycle_goal). One log line per decision names the
+    rule. Any failure in loading or deciding falls back to the legacy rules
+    (_legacy_cycle_goal) so a cycle always starts.
+    """
+    try:
+        async with db_pool.acquire() as conn:
+            signals = await load_signals(conn, session_id, cycle_number)
+        decision = decide_cycle_goal(signals)
+    except Exception:
+        logger.error(f"cycle_goal: decision failed for session={session_id} "
+                     f"cycle={cycle_number} — using legacy rules", exc_info=True)
+        return await _legacy_cycle_goal(session_id, cycle_number, db_pool)
+
+    logger.info(
+        f"cycle_goal: user={signals.user_id} session={session_id} cycle={cycle_number} "
+        f"goal={decision.goal} rule={decision.rule} reasons={decision.reasons} "
+        f"mood={signals.mood} level={signals.session_level}"
+    )
+    return decision.goal
+
+
+async def _legacy_cycle_goal(
+    session_id: str,
+    cycle_number: int,
+    db_pool: asyncpg.Pool
+) -> str:
+    """
+    FALLBACK ONLY (calculate_cycle_goal's except path): the pre-G4 rules.
 
     Intro phase (checked first): a bucket-0 user (brain_user.initial_level_bucket
     = 0) with a pending initial notion gets "notion". Pending = live, type

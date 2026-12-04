@@ -110,8 +110,8 @@ async def start_new_cycle(
             subtopic_id = None
         if notion_plan is None:
             logger.warning(
-                f"Cycle {cycle_number} 'notion' step build found no plan — "
-                f"falling back to 'story' (user={context.user_id}, session={session_id}, "
+                f"Cycle {cycle_number} 'notion' step build found no plan — decided goal "
+                f"'notion' replaced by 'story' (rule=cycle_goal_fallback, user={context.user_id}, session={session_id}, "
                 f"cycle_number={cycle_number}, level={interaction_user_level})"
             )
             cycle_goal = "story"
@@ -148,8 +148,8 @@ async def start_new_cycle(
             subtopic_id = None
         if intent_plan is None:
             logger.warning(
-                f"Cycle {cycle_number} 'intent' pack build found no plan — "
-                f"falling back to 'story' (user={context.user_id}, session={session_id}, "
+                f"Cycle {cycle_number} 'intent' pack build found no plan — decided goal "
+                f"'intent' replaced by 'story' (rule=cycle_goal_fallback, user={context.user_id}, session={session_id}, "
                 f"cycle_number={cycle_number}, level={interaction_user_level})"
             )
             cycle_goal = "story"

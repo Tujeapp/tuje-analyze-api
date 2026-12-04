@@ -3,7 +3,7 @@
 # ============================================================================
 # Cycle Goal Decision spec §2 (rule order, first match wins), §4 (onboarding),
 # §5 (signals). No DB, no env. Every v1 threshold lives in the block below.
-# NOT wired: calculate_cycle_goal is unchanged until G4.
+# Wired (G4): cycle_manager.cycle_calculations.calculate_cycle_goal.
 # ============================================================================
 
 from dataclasses import dataclass, field

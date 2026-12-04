@@ -94,8 +94,9 @@ async def load_signals(conn, session_id: str, cycle_number: int) -> Signals:
         WHERE s.id = $1
     """, session_id, s.cycle_number)
     if row is None:
-        logger.warning(f"load_signals: session {session_id} not found")
-        return s
+        # Empty signals would read as "no learning notion" → notion; let the
+        # caller's fail-safe (legacy rules) handle a missing session instead.
+        raise LookupError(f"load_signals: session {session_id} not found")
     s.user_id = row["user_id"]
     s.session_rank = row["session_rank"]
     s.session_level = row["session_level"]
