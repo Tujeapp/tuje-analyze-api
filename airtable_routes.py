@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, BackgroundTasks
 import asyncpg
 from pydantic import BaseModel, validator
 from datetime import datetime
+from decimal import Decimal
 from typing import List, Optional, Dict, Any
 import time
 import logging
@@ -681,7 +682,41 @@ class IntentEntry(BaseEntry):
     # DOES gate it in Airtable, so the layers disagree in the loose direction
     # here — same as name on this model.
     levelFrom: Optional[int] = None
+
+    # Both 0.0-1.0, two decimals. Neither is gated by ContentStatus and
+    # neither gets a defaulting validator: NULL is meaningful for both.
+    #
+    # masteryRatio: the proportion of the pack the user must know, weighted
+    #   by brain_vocab.commonness. Empty = engine default 0.70
+    #   (intent_vocab/rules.py). Set it only to make a pack stricter (0.85
+    #   for an essential pack) or looser (0.60 for a big pack of rare
+    #   words). Practical band is 0.50-0.90: above 0.90 a pack is almost
+    #   never considered known, below 0.50 it is considered known too early.
+    #   Bounds here are 0-1, not 0.50-0.90 -- the band is authoring
+    #   guidance, not a constraint.
+    #
+    # weightiness: tie-break ordering only, among packs sharing the same
+    #   level_from, higher first (intent_vocab/repository.py:142,
+    #   ORDER BY level_from ASC, weightiness DESC NULLS LAST, id).
+    #   1.00 = essential, 0.50 = useful, 0.20 = niche. Empty sorts after
+    #   every filled value at the same level. 0-1 for consistency with
+    #   brain_vocab.commonness; any scale would order the same.
+    #
+    # Decimal, not float: both columns are unconstrained NUMERIC, and a
+    # Python float binds its full binary expansion (0.7 is stored as
+    # 0.6999999999999999555910790149937383830547332763671875). A Decimal
+    # binds as written.
+    weightiness: Optional[Decimal] = None
+    masteryRatio: Optional[Decimal] = None
     archived: Optional[bool] = False
+
+    @validator('weightiness', 'masteryRatio')
+    def validate_unit_decimal(cls, v):
+        if v is None:
+            return None
+        if v < 0 or v > 1:
+            raise ValueError('Must be between 0.0 and 1.0')
+        return round(v, 2)
 
 class UserGoalEntry(BaseEntry):
     """User goal — one of 6 motivations for learning French.
@@ -894,8 +929,8 @@ SYNC_CONFIGS = {
     "intent": {
         "table_name": "brain_intent",
         "airtable_table": "Intent",
-        "columns": ["id", "name", "description", "level_from", "airtable_record_id",
-                   "created_at", "update_at", "live", "archived"],
+        "columns": ["id", "name", "description", "level_from", "weightiness", "mastery_ratio",
+                   "airtable_record_id", "created_at", "update_at", "live", "archived"],
         "timestamp_field": "LastContentSyncedAt",
         "use_now_timestamp": True
     },
@@ -1112,6 +1147,7 @@ def prepare_entry_data(entry: BaseEntry, entity_type: str) -> Dict:
         "descriptionEn": "description_en",
         "levelFrom": "level_from",
         "levelOwned": "level_owned",
+        "masteryRatio": "mastery_ratio",
         "levelTo": "level_to",
         "sessionMood": "session_mood",
         "sessionMoodIds": "session_mood_ids",
