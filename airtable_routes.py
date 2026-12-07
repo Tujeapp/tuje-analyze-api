@@ -529,14 +529,13 @@ class NotionEntry(BaseEntry):
     nameFr: str
     nameEn: str
     rank: int
-    score: float
     levelFrom: int
     levelOwned: int
-    weightiness: float
+    # score / weightiness: brain_notion.score and brain_notion.weightiness still exist in Postgres and keep their current values; they are deliberately no longer synced.
 
     # Lenient (optional, never raise on None)
     # description is NOT gated by the Airtable ContentStatus formula, unlike the
-    # five numerics. Keeping Pydantic strict here let a record read Done in
+    # three numerics. Keeping Pydantic strict here let a record read Done in
     # Airtable and then 422 on sync — the two layers disagreeing. The numerics
     # stay strict because the formula gates them too, so those layers agree.
     description: Optional[str] = None
@@ -557,20 +556,6 @@ class NotionEntry(BaseEntry):
         if v < 0:
             raise ValueError('Numeric fields must be non-negative')
         return v
-    
-    @validator('score')
-    def validate_score(cls, v):
-        if v < 0:
-            raise ValueError('Score must be non-negative')
-        return v
-    
-    @validator('weightiness')
-    def validate_weightiness(cls, v):
-        if v is None:
-            raise ValueError('Weightiness cannot be None')
-        if v < 0.0 or v > 1.0:
-            raise ValueError('Weightiness must be between 0.0 and 1.0')
-        return round(v, 2)
 
     @validator('mistakeIds', 'requiredNotionIds', 'trickyVocabIds')
     def validate_optional_arrays(cls, v):
@@ -937,8 +922,9 @@ SYNC_CONFIGS = {
     "notion": {
         "table_name": "brain_notion",
         "airtable_table": "Notion",
+        # brain_notion.score and brain_notion.weightiness still exist in Postgres and keep their current values; they are deliberately no longer synced.
         "columns": ["id", "name_fr", "name_en", "description", "rank", "live", "archived",
-                   "score", "level_from", "level_owned", "weightiness",
+                   "level_from", "level_owned",
                    "type", "mistake_ids", "required_notion_ids", "tricky_vocab_ids",
                    "airtable_record_id", 
                    "created_at", "update_at"],
